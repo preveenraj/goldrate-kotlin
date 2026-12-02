@@ -5,8 +5,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 /** Root of every keralagold.com page we scrape. */
@@ -15,6 +17,70 @@ const val BASE = "https://www.keralagold.com/"
 /** URL of the daily per-gram archive for a given month/year, e.g. "january" + 2026. */
 fun dailyUrl(monthName: String, year: Int): String =
     BASE + "daily-gold-prices-${monthName.lowercase(Locale.US)}-$year.htm"
+
+/**
+ * URL of a finished month's per-gram page, e.g. "november" + 2026. It carries
+ * the same 280px table as the live page, so [parseDailyPage] reads both —
+ * unlike the per-pavan `daily-gold-prices-*` archives.
+ */
+fun perGramArchiveUrl(monthName: String, year: Int): String =
+    BASE + "kerala-gold-rate-per-gram-${monthName.lowercase(Locale.US)}-$year.htm"
+
+/** How far back the trend reaches, in days: the longest [TrendRange]. */
+private val TREND_DAYS = TrendRange.entries.maxOf { it.days }
+
+/** A finished month's readings never change, so each archive is fetched once. */
+private val archiveCache = ConcurrentHashMap<String, List<RatePoint>>()
+
+/**
+ * The finished months a history ending on [latestDate] needs to reach back
+ * [days] days: every month from the window's first day up to, but not
+ * including, the latest reading's own month. Usually just the previous month;
+ * two when a short February falls inside the window.
+ */
+internal fun archiveMonthsFor(latestDate: String, days: Int): List<Pair<String, Int>> {
+    val latest = try {
+        SimpleDateFormat("dd-MMM-yy", Locale.US).parse(latestDate)
+    } catch (e: Exception) {
+        null
+    } ?: return emptyList()
+    fun monthIndex(c: Calendar) = c.get(Calendar.YEAR) * 12 + c.get(Calendar.MONTH)
+    val latestMonth = monthIndex(Calendar.getInstance().apply { time = latest })
+    val month = Calendar.getInstance().apply {
+        time = latest
+        add(Calendar.DAY_OF_YEAR, -(days - 1))
+        set(Calendar.DAY_OF_MONTH, 1)
+    }
+    val out = mutableListOf<Pair<String, Int>>()
+    while (monthIndex(month) < latestMonth) {
+        out.add(SimpleDateFormat("MMMM", Locale.US).format(month.time) to month.get(Calendar.YEAR))
+        month.add(Calendar.MONTH, 1)
+    }
+    return out
+}
+
+/**
+ * Puts the [earlier] readings that predate [history] in front of it. The two
+ * may overlap — the backup source's ten days can reach into last month — so
+ * [history] is kept whole and only what comes before its first day is added.
+ */
+internal fun prependEarlier(earlier: List<RatePoint>, history: List<RatePoint>): List<RatePoint> {
+    val first = history.firstNotNullOfOrNull { epochDay(it.date) } ?: return history
+    return earlier.filter { point -> epochDay(point.date)?.let { it < first } ?: false } + history
+}
+
+/**
+ * Readings from the finished months before [current]'s, enough for the trend
+ * to cover its longest range. The live page only holds the month so far, so
+ * without this "last 2 weeks" on the 3rd of the month would show three days.
+ * A month that fails to load is skipped (and retried next time), leaving the
+ * chart with what it has rather than nothing.
+ */
+suspend fun fetchEarlierHistory(current: Result): List<RatePoint> =
+    archiveMonthsFor(current.date, TREND_DAYS).flatMap { (month, year) ->
+        val url = perGramArchiveUrl(month, year)
+        archiveCache[url] ?: fetchDaily(url)?.history?.also { archiveCache[url] = it } ?: emptyList()
+    }
 
 /** URL of the monthly (per-pavan) chart for a past year. */
 fun monthlyUrl(year: Int): String = BASE + "monthly-gold-prices-$year.htm"

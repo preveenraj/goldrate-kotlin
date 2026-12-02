@@ -7,6 +7,42 @@ data class RatePoint(
     val session: String? = null,
 )
 
+/**
+ * The windows the gold trend can be viewed over. Rolling rather than calendar:
+ * on the 1st of a month "this month" is a single day, and the month just gone
+ * is what anyone wants to see.
+ */
+enum class TrendRange(val label: String, val days: Int, val title: String) {
+    WEEK("1W", 7, "Last 7 days"),
+    TWO_WEEKS("2W", 14, "Last 14 days"),
+    MONTH("1M", 30, "Last 30 days"),
+}
+
+/** The readings within [range] of the latest one, counting its day as the first. */
+fun List<RatePoint>.within(range: TrendRange): List<RatePoint> {
+    val latest = lastOrNull()?.let { epochDay(it.date) } ?: return this
+    val start = latest - (range.days - 1)
+    return filter { point -> epochDay(point.date)?.let { it >= start } ?: false }
+}
+
+/** A move measured against the last reading of an earlier day, dated [since]. */
+data class DayChange(val amount: Int, val since: String)
+
+/**
+ * How far the latest reading has moved since the previous rate day closed —
+ * its *last* reading, not this morning's session. On a day Kerala posts a
+ * second rate, the change since the morning is a different number (2 Dec 2026:
+ * +₹125 since the morning, −₹55 since 1 Dec closed), and "Day Change" read as
+ * the first while meaning the second. Null when no earlier day is present.
+ */
+fun List<RatePoint>.changeSincePreviousDay(): DayChange? {
+    val latest = lastOrNull() ?: return null
+    val latestDay = epochDay(latest.date) ?: return null
+    val previous = lastOrNull { point -> epochDay(point.date)?.let { it < latestDay } ?: false }
+        ?: return null
+    return DayChange(latest.rate - previous.rate, previous.date)
+}
+
 /** The full set of data shown on the screen, derived from the monthly table. */
 data class Result(
     val rate: Int,

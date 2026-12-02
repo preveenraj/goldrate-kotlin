@@ -1,6 +1,8 @@
 package com.techrush_app.goldrate
 
 import android.util.Log
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,29 +67,44 @@ fun epochDay(dateString: String): Long? = try {
     null
 }
 
-/** Today's date in the same "5-Sep-26" form the sources publish. */
-fun todayRateDate(): String = SimpleDateFormat("dd-MMM-yy", Locale.US).format(Date())
+/** What [preferNewer] compares, whichever metal the reading is for. */
+internal data class ReadingKey(val date: String, val rate: Int, val history: List<RatePoint>)
 
-/** True if a scraped date is today's. An unparseable date is never today. */
-fun isRateDateToday(dateString: String): Boolean {
-    val day = epochDay(dateString) ?: return false
-    return day == epochDay(todayRateDate())
-}
+internal fun Result.key() = ReadingKey(date, rate, history)
+
+internal fun SilverResult.key() = ReadingKey(date, perKg, history)
 
 /**
- * Chooses between a feed reading and a freshly scraped one, for when the feed
- * was not dated today.
+ * Chooses between a feed reading and a freshly scraped one.
  *
- * The scrape only wins if it is strictly newer. On a Sunday or a holiday no
- * source has moved and both carry the same older date; the feed is then the
- * better of the two, because it carries the fuller history the chart draws.
+ * A later date wins outright. The same date is the hard case, because Kerala
+ * often posts a second rate around midday: the feed is a snapshot from whenever
+ * the publisher last ran (two to five hours apart in practice), so a feed dated
+ * today can still be carrying the morning rate after the afternoon one is out.
+ * On the same day:
+ *
+ * - Same rate: nothing has moved. The fuller history wins, ties to the feed —
+ *   on a Sunday or a holiday this is the normal case.
+ * - Different rates: the scrape wins, being live, unless its rate is one the
+ *   feed already shows as an *earlier* reading that day, with the feed's own
+ *   rate unknown to the scrape. That means the scraped source is lagging behind
+ *   the one the feed was built from.
  */
-internal fun <T : Any> preferNewer(feed: T?, scraped: T?, dateOf: (T) -> String): T? {
+internal fun <T : Any> preferNewer(feed: T?, scraped: T?, keyOf: (T) -> ReadingKey): T? {
     if (feed == null) return scraped
     if (scraped == null) return feed
-    val feedDay = epochDay(dateOf(feed)) ?: return scraped
-    val scrapedDay = epochDay(dateOf(scraped)) ?: return feed
-    return if (scrapedDay > feedDay) scraped else feed
+    val f = keyOf(feed)
+    val s = keyOf(scraped)
+    val feedDay = epochDay(f.date) ?: return scraped
+    val scrapedDay = epochDay(s.date) ?: return feed
+    if (scrapedDay != feedDay) return if (scrapedDay > feedDay) scraped else feed
+
+    if (f.rate == s.rate) return if (s.history.size > f.history.size) scraped else feed
+
+    val feedToday = f.history.filter { epochDay(it.date) == feedDay }.map { it.rate }
+    val scrapedToday = s.history.filter { epochDay(it.date) == feedDay }.map { it.rate }
+    val scrapeIsBehind = s.rate in feedToday.dropLast(1) && f.rate !in scrapedToday
+    return if (scrapeIsBehind) feed else scraped
 }
 
 /** Formats a whole-day epoch count back into a compact "26 Jun" label. */
@@ -95,37 +112,25 @@ fun formatEpochDay(day: Long): String =
     SimpleDateFormat("dd MMM", Locale.US).format(Date(day * 86_400_000L))
 
 /**
- * Today's per-gram 22K rate, from the first of three sources that answers.
+ * The latest per-gram 22K rate. Reads the CI-built feed and scrapes
+ * keralagold.com at the same time, then keeps the newer reading
+ * ([preferNewer]). goodreturns, which publishes the identical Kerala 22K
+ * figure, stands in if keralagold.com fails. Only a total failure of every
+ * source reaches the error state.
  *
- * 1. [fetchFeedGold] — the CI-built feed. Preferred because a source changing
- *    its markup is then fixed by a workflow edit, with no Play release.
- * 2. keralagold.com, scraped on-device, as the app has always done.
- * 3. goodreturns, which publishes the identical Kerala 22K figure.
- *
- * Only a total failure of all three reaches the error state.
- *
- * The feed short-circuits the rest only when it is dated *today*. A feed that
- * is freshly generated but still carrying yesterday's rate — the publisher ran
- * before the sources had posted the day's figure — used to be trusted on its
- * generation time alone, which pinned the screen to yesterday for as long as
- * it took the next publish to land, with refreshing powerless to help. So a
- * stale feed now falls through to the scrapers, and the newer of the two
- * readings wins.
+ * The feed used to short-circuit the scrape whenever it was dated today. That
+ * pinned the morning rate on screen after a midday change, for as long as the
+ * publisher took to run again (hours), and refreshing re-read the same feed.
+ * Fetching both costs one page, and the two run concurrently.
  */
-suspend fun fetchData(): Result? {
-    val feed = fetchFeedGold()
-    if (feed != null && isRateDateToday(feed.date)) return feed
-    if (feed == null) {
-        Log.w("fetchData", "Rates feed unavailable; scraping on-device")
-    } else {
-        Log.w("fetchData", "Feed is dated ${feed.date}, not today; scraping to see if a source has moved on")
-    }
+suspend fun fetchData(): Result? = coroutineScope {
+    val feed = async { fetchFeedGold() }
     val scraped = fetchDaily(BASE + "kerala-gold-rate-per-gram.htm")
         ?: run {
             Log.w("fetchData", "Primary source failed; trying the backup")
             fetchBackupGold()
         }
-    return preferNewer(feed, scraped) { it.date }
+    preferNewer(feed.await(), scraped) { it.key() }
 }
 
 // The rate table on every daily page, e.g.

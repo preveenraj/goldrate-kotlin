@@ -62,19 +62,28 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Detailed view of the current month's per-gram history: the interactive chart
- * plus month high/low stats. A thin wrapper over the shared chart scaffold.
+ * Detailed view of the recent per-gram history over a rolling [range]: the
+ * interactive chart plus high/low stats for that window. [points] arrive
+ * already cut to the range. A thin wrapper over the shared chart scaffold.
  */
 @Composable
-fun RateDetailScreen(data: Result, purity: Purity, onBack: () -> Unit) {
-    ChartScaffold(title = "Monthly Trend", onBack = onBack) {
+fun RateDetailScreen(
+    points: List<RatePoint>,
+    range: TrendRange,
+    onRangeChange: (TrendRange) -> Unit,
+    purity: Purity,
+    onBack: () -> Unit,
+) {
+    ChartScaffold(title = "Trend", onBack = onBack) {
+        TrendRangeToggle(range = range, onRangeChange = onRangeChange)
+        Spacer(Modifier.height(16.dp))
         RateChartCard(
-            unitLabel = purity.label + " · ₹ PER GRAM",
+            unitLabel = purity.label + " · ₹ PER GRAM · " + range.title.uppercase(java.util.Locale.US),
             hint = "Drag across the chart to inspect any day",
-            points = data.history,
+            points = points,
         )
         Spacer(Modifier.height(16.dp))
-        SeriesStats(points = data.history)
+        SeriesStats(points = points)
     }
 }
 

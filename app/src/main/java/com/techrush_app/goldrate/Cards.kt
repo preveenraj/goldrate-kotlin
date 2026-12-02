@@ -89,6 +89,22 @@ fun SegmentedToggle(
     }
 }
 
+/** The 1W / 2W / 1M picker over the gold trend, shared by the dashboard card
+ *  and the detail screen. */
+@Composable
+fun TrendRangeToggle(
+    range: TrendRange,
+    onRangeChange: (TrendRange) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SegmentedToggle(
+        options = TrendRange.entries.map { it.label },
+        selectedIndex = range.ordinal,
+        onSelect = { onRangeChange(TrendRange.entries[it]) },
+        modifier = modifier,
+    )
+}
+
 /** Tappable navigation card: a title, subtitle and a chevron. Used for Explore
  *  entries and the history drill-down lists. */
 @Composable

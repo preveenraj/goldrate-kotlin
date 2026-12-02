@@ -2,6 +2,8 @@ package com.techrush_app.goldrate
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
@@ -94,25 +96,19 @@ private fun normaliseDate(match: MatchResult): String {
  * ten-day table can't be found, so a layout change degrades to the error state
  * instead of showing invented numbers.
  *
- * As with gold, the feed short-circuits the scrapers only when it is dated
- * today; a feed still carrying yesterday's rate falls through to them and the
- * newer of the two readings wins. See [fetchData].
+ * As with gold, the feed and the scrape run together and the newer reading
+ * wins, so a feed snapshot from the morning can't hide a later change. See
+ * [fetchData] and [preferNewer].
  */
-suspend fun fetchSilver(): SilverResult? {
-    val feed = fetchFeedSilver()
-    if (feed != null && isRateDateToday(feed.date)) return feed
-    if (feed == null) {
-        Log.w("fetchSilver", "Rates feed unavailable; scraping on-device")
-    } else {
-        Log.w("fetchSilver", "Feed is dated ${feed.date}, not today; scraping to see if a source has moved on")
-    }
+suspend fun fetchSilver(): SilverResult? = coroutineScope {
+    val feed = async { fetchFeedSilver() }
     val html = fetchHtml(SILVER_URL)
     // One host shouldn't be able to empty the tab — see [fetchBackupSilver].
     val scraped = (if (html != null) parseSilverPage(html) else null)
         ?: fetchBackupSilver().also {
             if (it != null) Log.w("fetchSilver", "Primary source failed; served the backup")
         }
-    return preferNewer(feed, scraped) { it.date }
+    preferNewer(feed.await(), scraped) { it.key() }
 }
 
 /**

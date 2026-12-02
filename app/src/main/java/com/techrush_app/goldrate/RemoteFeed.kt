@@ -11,10 +11,11 @@ import org.json.JSONObject
  *
  * The point is that a source changing its markup can be fixed without a Play
  * release: `tools/build_rates.py` is edited, the workflow republishes, and
- * every user picks it up on their next launch. The on-device scrapers stay
- * behind this as a fallback, so the feed is a fast path rather than a single
- * point of failure — if it's unreachable, stale, or a schema the app doesn't
- * know, the app scrapes for itself exactly as before.
+ * every user picks it up on their next launch. The app scrapes alongside it
+ * and keeps whichever reading is newer (see [preferNewer]), so the feed is
+ * never a single point of failure, and a snapshot from hours ago can't hide a
+ * midday rate change. If it's unreachable, stale, or a schema the app doesn't
+ * know, the scrape is all that's left, exactly as before.
  *
  * Built by `.github/workflows/rates.yml`.
  */

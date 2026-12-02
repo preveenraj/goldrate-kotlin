@@ -26,6 +26,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +43,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.techrush_app.goldrate.ui.theme.CardBg
 import com.techrush_app.goldrate.ui.theme.CardBorder
 import com.techrush_app.goldrate.ui.theme.Gold
@@ -70,7 +73,7 @@ enum class MetalTab(val label: String, val accent: Color, val accentSoft: Color)
 
 /** A destination pushed onto the in-app navigation stack. Home is the base. */
 sealed interface Screen {
-    data object MonthDetail : Screen
+    data object TrendDetail : Screen
     data object ThisYear : Screen
     data object AllTime : Screen
     data object Forecast : Screen
@@ -87,13 +90,16 @@ sealed interface Screen {
 private fun AppScreen(
     screen: Screen,
     data: Result?,
+    trend: List<RatePoint>,
+    range: TrendRange,
+    onRangeChange: (TrendRange) -> Unit,
     silver: SilverResult?,
     purity: Purity,
     onNavigate: (Screen) -> Unit,
     onBack: () -> Unit,
 ) {
     when (screen) {
-        Screen.MonthDetail -> data?.let { RateDetailScreen(it.at(purity), purity, onBack) }
+        Screen.TrendDetail -> RateDetailScreen(trend, range, onRangeChange, purity, onBack)
         Screen.ThisYear -> ThisYearScreen(purity, onBack)
         Screen.AllTime -> AllTimeScreen(purity, onBack)
         Screen.Forecast -> ForecastScreen(purity, onBack)
@@ -123,6 +129,15 @@ fun Container() {
     var data by remember { mutableStateOf<Result?>(null) }
     var isLoading by remember { mutableStateOf(!isPreview) }
     var isRefreshing by remember { mutableStateOf(false) }
+    // When each metal last finished a fetch, so returning to the app can tell
+    // whether what's on screen is worth re-checking. 0 = never.
+    var goldFetchedAt by remember { mutableLongStateOf(0L) }
+    var silverFetchedAt by remember { mutableLongStateOf(0L) }
+
+    // Readings from the months before the live page's, so the trend's rolling
+    // ranges reach back past the 1st. Empty until loaded, or if it fails.
+    var earlier by remember { mutableStateOf<List<RatePoint>>(emptyList()) }
+    var range by remember { mutableStateOf(TrendRange.MONTH) }
 
     var silver by remember { mutableStateOf<SilverResult?>(null) }
     var silverLoading by remember { mutableStateOf(false) }
@@ -156,6 +171,7 @@ fun Container() {
     } else {
         LaunchedEffect(Unit) {
             data = fetchData()
+            goldFetchedAt = System.currentTimeMillis()
             isLoading = false
         }
     }
@@ -167,6 +183,7 @@ fun Container() {
             if (tab == MetalTab.SILVER && silver == null && !silverTried) {
                 silverLoading = true
                 silver = fetchSilver()
+                silverFetchedAt = System.currentTimeMillis()
                 silverTried = true
                 silverLoading = false
             }
@@ -180,6 +197,7 @@ fun Container() {
             isRefreshing = true
             val fresh = fetchData()
             if (fresh != null) data = fresh
+            goldFetchedAt = System.currentTimeMillis()
             isLoading = false
             isRefreshing = false
         }
@@ -191,11 +209,42 @@ fun Container() {
             if (silver == null) silverLoading = true else silverRefreshing = true
             val fresh = fetchSilver()
             if (fresh != null) silver = fresh
+            silverFetchedAt = System.currentTimeMillis()
             silverTried = true
             silverLoading = false
             silverRefreshing = false
         }
     }
+
+    if (!isPreview) {
+        // The app can sit in the background for hours and come back showing
+        // whatever it loaded in the morning — after Kerala's midday rate
+        // change, that's the wrong rate with nothing to say so. Coming back to
+        // it re-checks anything older than a few minutes. Skips the catch-up
+        // ON_START at first composition, when nothing has loaded yet.
+        LifecycleEventEffect(Lifecycle.Event.ON_START) {
+            val now = System.currentTimeMillis()
+            if (goldFetchedAt > 0 && !isRefreshing && now - goldFetchedAt > RECHECK_AFTER_MILLIS) {
+                refreshGold()
+            }
+            if (silverFetchedAt > 0 && !silverRefreshing && !silverLoading &&
+                now - silverFetchedAt > RECHECK_AFTER_MILLIS
+            ) {
+                refreshSilver()
+            }
+        }
+
+        LaunchedEffect(data) {
+            data?.let { earlier = fetchEarlierHistory(it) }
+        }
+    }
+
+    // The rolling history at the chosen purity, cut to the chosen range. The
+    // dashboard card and the detail screen share it, so the range carries over.
+    // Day Change reads the uncut history: on the 1st, yesterday is in the archive.
+    val history = data?.let { prependEarlier(earlier, it.history).at(purity) }.orEmpty()
+    val trend = history.within(range)
+    val dayChange = history.changeSincePreviousDay()
 
     Box(
         modifier = Modifier
@@ -209,6 +258,9 @@ fun Container() {
             AppScreen(
                 screen = top,
                 data = data,
+                trend = trend,
+                range = range,
+                onRangeChange = { range = it },
                 silver = silver,
                 purity = purity,
                 onNavigate = { navStack.add(it) },
@@ -231,6 +283,10 @@ fun Container() {
                                 ) {
                                     RateDashboard(
                                         data = currentData.at(purity),
+                                        dayChange = dayChange,
+                                        trend = trend,
+                                        range = range,
+                                        onRangeChange = { range = it },
                                         purity = purity,
                                         onPurityChange = { purity = it },
                                         onNavigate = { navStack.add(it) },
@@ -305,12 +361,19 @@ private fun MetalTabBar(selected: MetalTab, onSelect: (MetalTab) -> Unit) {
     }
 }
 
+/** How long the app may sit in the background before coming back re-fetches. */
+private const val RECHECK_AFTER_MILLIS = 5L * 60 * 1000
+
 /** The two purities the gold screen can show. Order matches [Purity.entries]. */
 private val PURITY_LABELS = Purity.entries.map { it.label }
 
 @Composable
 private fun RateDashboard(
     data: Result,
+    dayChange: DayChange?,
+    trend: List<RatePoint>,
+    range: TrendRange,
+    onRangeChange: (TrendRange) -> Unit,
     purity: Purity,
     onPurityChange: (Purity) -> Unit,
     onNavigate: (Screen) -> Unit,
@@ -334,8 +397,7 @@ private fun RateDashboard(
         Spacer(Modifier.height(14.dp))
 
         val pavan = data.rate * 8
-        val changeText = (if (data.change > 0) "+" else if (data.change < 0) "-" else "") +
-                "₹" + formatINR(data.change.absoluteValue)
+        val changeText = dayChange?.let { signedRupees(it.amount) } ?: "—"
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             StatCard(
                 label = "Pavan · 8g · " + purity.label,
@@ -345,7 +407,8 @@ private fun RateDashboard(
             StatCard(
                 label = "Day Change",
                 value = changeText,
-                valueColor = trendColor(data.change),
+                sub = dayChange?.let { "vs " + formatShortDate(it.since) },
+                valueColor = trendColor(dayChange?.amount ?: 0),
                 modifier = Modifier.weight(1f),
             )
         }
@@ -367,10 +430,10 @@ private fun RateDashboard(
         Spacer(Modifier.height(14.dp))
 
         TrendCard(
-            history = data.history.map { it.rate },
-            high = data.high.rate,
-            low = data.low.rate,
-            onClick = { onNavigate(Screen.MonthDetail) },
+            points = trend,
+            range = range,
+            onRangeChange = onRangeChange,
+            onClick = { onNavigate(Screen.TrendDetail) },
         )
         Spacer(Modifier.height(24.dp))
 
@@ -517,8 +580,7 @@ private fun TrendChip(rate: Int, change: Int) {
         change < 0 -> TrendDownBg
         else -> TrendFlatBg
     }
-    val amount = (if (change > 0) "+" else if (change < 0) "-" else "") +
-            "₹" + formatINR(change.absoluteValue)
+    val amount = signedRupees(change)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -541,11 +603,17 @@ private fun TrendChip(rate: Int, change: Int) {
 }
 
 @Composable
-private fun TrendCard(history: List<Int>, high: Int, low: Int, onClick: () -> Unit) {
+private fun TrendCard(
+    points: List<RatePoint>,
+    range: TrendRange,
+    onRangeChange: (TrendRange) -> Unit,
+    onClick: () -> Unit,
+) {
+    val rates = points.map { it.rate }
     SurfaceCard(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text(
-                text = "THIS MONTH",
+                text = range.title.uppercase(java.util.Locale.US),
                 color = TextTertiary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -560,8 +628,10 @@ private fun TrendCard(history: List<Int>, high: Int, low: Int, onClick: () -> Un
             )
         }
         Spacer(Modifier.height(12.dp))
+        TrendRangeToggle(range = range, onRangeChange = onRangeChange)
+        Spacer(Modifier.height(12.dp))
         Sparkline(
-            points = history,
+            points = rates,
             lineColor = Gold,
             modifier = Modifier
                 .fillMaxWidth()
@@ -570,13 +640,13 @@ private fun TrendCard(history: List<Int>, high: Int, low: Int, onClick: () -> Un
         Spacer(Modifier.height(10.dp))
         Row(modifier = Modifier.fillMaxWidth()) {
             Text(
-                text = "Low ₹" + formatINR(low),
+                text = "Low ₹" + formatINR(rates.minOrNull() ?: 0),
                 color = TextSecondary,
                 fontSize = 12.sp,
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = "High ₹" + formatINR(high),
+                text = "High ₹" + formatINR(rates.maxOrNull() ?: 0),
                 color = TextSecondary,
                 fontSize = 12.sp,
                 textAlign = TextAlign.End,
@@ -620,6 +690,10 @@ private fun ErrorState(what: String, accent: Color, onRetry: () -> Unit) {
         )
     }
 }
+
+/** "+₹125", "-₹55" or "₹0". */
+private fun signedRupees(change: Int): String =
+    (if (change > 0) "+" else if (change < 0) "-" else "") + "₹" + formatINR(change.absoluteValue)
 
 private fun trendColor(change: Int): Color = when {
     change > 0 -> TrendUp
