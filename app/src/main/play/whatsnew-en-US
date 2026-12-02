@@ -1,3 +1,3 @@
-• Fixed the rate sometimes staying on yesterday's figure through the morning, with refreshing unable to update it
-• The app now checks the rate is actually today's, and fetches it itself if not
-• Fixed the silver backup source showing the wrong date for its rate
+• Catches the midday rate change: the app checks the live rate every time it loads, and refreshes when you come back to it
+• New 1W / 2W / 1M trend views that reach back into last month, so early in a month you still see the recent trend
+• Day Change now compares with yesterday's closing rate
